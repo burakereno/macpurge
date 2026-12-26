@@ -61,7 +61,9 @@ enum UpdateInstaller {
           done < <(/usr/bin/pgrep -x "$EXECUTABLE" || true)
           /bin/mv "$TARGET" "$STAGING/failed.app" 2>/dev/null || true
         fi
-        /bin/mv "$BACKUP_APP" "$TARGET" 2>/dev/null || true
+        if [[ -e "$TARGET" || -L "$TARGET" ]] || ! /bin/mv "$BACKUP_APP" "$TARGET"; then
+          echo "Recovery failed. Previous app retained in $BACKUP_APP" > "$RESULT"
+        fi
       fi
       if [[ -d "$TARGET" ]]; then /usr/bin/open "$TARGET" 2>/dev/null || true; fi
     fi
@@ -85,14 +87,14 @@ enum UpdateInstaller {
     details=$(/usr/bin/codesign -dv --verbose=4 "$app" 2>&1)
     team=$(printf '%s\n' "$details" | /usr/bin/sed -n 's/^TeamIdentifier=//p')
     [[ "$team" == "$EXPECTED_TEAM_ID" ]] || fail 'Publisher mismatch'
-    requirement="anchor apple generic and identifier \"$BUNDLE_ID\" and certificate leaf[subject.OU] = \"$EXPECTED_TEAM_ID\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
+    requirement="anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and identifier \"$BUNDLE_ID\" and certificate leaf[subject.OU] = \"$EXPECTED_TEAM_ID\""
     /usr/bin/codesign --verify --strict -R "=$requirement" "$app" || fail 'Designated requirement mismatch'
     /usr/sbin/spctl --assess --type execute --verbose=4 "$app" || fail 'Gatekeeper rejected app'
   }
 
   [[ "$WORK" == "$(/usr/bin/dirname "$DMG")" && -d "$TARGET" && ! -L "$TARGET" ]] || fail 'Invalid installation paths'
   [[ "$(/usr/bin/shasum -a 256 "$DMG" | /usr/bin/awk '{print $1}')" == "$EXPECTED_HASH" ]] || fail 'Checksum mismatch'
-  /usr/bin/codesign --verify --strict "$DMG" || fail 'Invalid DMG signature'
+  /usr/bin/codesign --verify --strict -R "=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"66K3EFBVB6\"" "$DMG" || fail 'Invalid DMG signature'
   details=$(/usr/bin/codesign -dv --verbose=4 "$DMG" 2>&1)
   [[ "$(printf '%s\n' "$details" | /usr/bin/sed -n 's/^TeamIdentifier=//p')" == "$EXPECTED_TEAM_ID" ]] || fail 'DMG publisher mismatch'
   /usr/sbin/spctl --assess --type open --context context:primary-signature "$DMG" || fail 'Gatekeeper rejected DMG'
@@ -114,18 +116,24 @@ enum UpdateInstaller {
   /bin/mv "$TARGET" "$BACKUP_APP"
   /bin/mv "$STAGED_APP" "$TARGET"
   REPLACED=1
-  /usr/bin/open "$TARGET" || fail 'Could not launch update'
-  launchConfirmation=0
-  for ((i=0; i<100; i++)); do
-    while read -r pid; do
-      if [[ "$(/bin/ps -p "$pid" -o comm= 2>/dev/null)" == "$TARGET/Contents/MacOS/$EXECUTABLE" ]]; then
-        launchConfirmation=$((launchConfirmation+1))
-      fi
-    done < <(/usr/bin/pgrep -x "$EXECUTABLE" || true)
-    [[ "$launchConfirmation" -ge 3 ]] && break
-    /bin/sleep 0.3
+  nonce="${WORK##*/macpurge-update-}"
+  /usr/bin/open -n "$TARGET" --args --macpurge-update "$nonce"
+  receipt="$WORK/started"
+  for ((i=0; i<60; i++)); do
+      [[ -f "$receipt" ]] && break
+      /bin/sleep 0.5
   done
-  [[ "$launchConfirmation" -ge 3 ]] || fail 'New executable did not remain running'
+  [[ -f "$receipt" && ! -L "$receipt" ]] || exit 1
+  { read -r token; read -r version; IFS= read -r path; read -r pid; } < "$receipt"
+  [[ "$token" == "$nonce" && "$version" == "$VERSION" && "$path" == "$TARGET" ]] || exit 1
+  [[ "$pid" =~ ^[1-9][0-9]*$ && "$pid" != "$PARENT_PID" ]] || exit 1
+  # Require a stable process at the installed path.
+  confirmedPID="$pid"
+  for ((i=0; i<=10; i++)); do
+      [[ "$pid" == "$confirmedPID" ]] || exit 1
+      [[ "$(/bin/ps -ww -p "$pid" -o comm=)" == "$TARGET/Contents/MacOS/$EXECUTABLE" ]] || exit 1
+      /bin/sleep 0.5
+  done
   /bin/rm -rf "$BACKUP_APP"
   /bin/rm -f "$RESULT"
   SUCCESS=1

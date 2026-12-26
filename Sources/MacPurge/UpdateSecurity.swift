@@ -14,7 +14,7 @@ struct UpdateManifest: Codable, Equatable, Sendable {
 }
 
 enum UpdateSecurity {
-  static let requirement = "anchor apple generic and identifier \"\(ReleaseContract.bundleIdentifier)\" and certificate leaf[subject.OU] = \"\(ReleaseContract.teamIdentifier)\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
+  static let requirement = "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and identifier \"\(ReleaseContract.bundleIdentifier)\" and certificate leaf[subject.OU] = \"\(ReleaseContract.teamIdentifier)\""
 
   static func sha256(of url: URL) throws -> String {
     let file = try FileHandle(forReadingFrom: url)
@@ -56,6 +56,7 @@ enum UpdateSecurity {
   private static func verifySignature(_ url: URL, app: Bool = false) async throws {
     var arguments = ["--verify", "--strict"]
     if app { arguments += ["--deep", "-R=" + requirement] }
+    else { arguments += ["-R=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"66K3EFBVB6\""] }
     _ = try await InventoryCommand.output("/usr/bin/codesign", arguments + [url.path], timeout: .seconds(60))
     let data = try await InventoryCommand.output("/usr/bin/codesign", ["-d", "--verbose=4", url.path], captureError: true)
     let details = String(decoding: data, as: UTF8.self)

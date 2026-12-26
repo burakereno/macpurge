@@ -46,11 +46,11 @@ struct UpdateRelease: Equatable, Sendable {
 struct UpdateService: Sendable {
   let session: URLSession
   private let load: @Sendable (URLRequest) async throws -> (Data, URLResponse)
-  init(session: URLSession = .shared,
+  init(session: URLSession = UpdateNetwork.session,
     load: (@Sendable (URLRequest) async throws -> (Data, URLResponse))? = nil
   ) {
     self.session = session
-    self.load = load ?? { try await session.data(for: $0) }
+    self.load = load ?? { try await UpdateNetwork.data($0, limit: 65536) }
   }
 
   static let latestURL = URL(string: "https://github.com/\(ReleaseContract.owner)/\(ReleaseContract.repository)/releases/latest")!
@@ -87,10 +87,16 @@ struct UpdateService: Sendable {
   }
 
   func fetch() async throws -> UpdateRelease {
+    guard let release = try await fetch(current: nil) else { throw UpdateError.missingVersion }
+    return release
+  }
+
+  func fetch(current: String?) async throws -> UpdateRelease? {
     let (_, latest) = try await load(Self.request(Self.latestURL, head: true))
     try Self.validate(latest)
     guard let resolved = latest.url else { throw UpdateError.missingVersion }
     let urls = try Self.releaseURLs(from: resolved)
+    if let current, try UpdateVersion(urls.version) <= UpdateVersion(current) { return nil }
     let (_, dmgResponse) = try await load(Self.request(urls.dmg, head: true))
     if (dmgResponse as? HTTPURLResponse)?.statusCode == 404 { throw UpdateError.missingAsset }
     try Self.validate(dmgResponse)
@@ -114,7 +120,9 @@ struct UpdateService: Sendable {
     guard release.version == urls.version, release.downloadURL == urls.dmg,
       release.manifestURL == urls.manifest else { throw UpdateError.invalidManifest }
     try release.manifest.validate(version: release.version)
+    guard !UpdateNetwork.throttled else { throw URLError(.resourceUnavailable) }
     let (temporary, response) = try await session.download(for: Self.request(urls.dmg))
+    UpdateNetwork.observe(response)
     defer { try? FileManager.default.removeItem(at: temporary) }
     try Self.validate(response)
     let destination = directory.appendingPathComponent(ReleaseContract.assetName)
@@ -136,7 +144,7 @@ struct UpdateService: Sendable {
   private(set) var lastChecked: Date?
   private(set) var installationStatus: String?
   private let currentVersion: String
-  private let fetch: @Sendable () async throws -> UpdateRelease
+  private let fetch: @Sendable () async throws -> UpdateRelease?
   private var timer: Task<Void, Never>?
   private let defaults: UserDefaults
   var automaticChecks: Bool {
@@ -151,18 +159,30 @@ struct UpdateService: Sendable {
 
   init(defaults: UserDefaults = .standard,
     version: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0",
-    fetch: @escaping @Sendable () async throws -> UpdateRelease = { try await UpdateService().fetch() }
+    fetch: (@Sendable () async throws -> UpdateRelease?)? = nil
   ) {
     self.defaults = defaults
     self.currentVersion = version
-    self.fetch = fetch
+    self.fetch = fetch ?? { try await UpdateService().fetch(current: version) }
     automaticChecks = defaults.object(forKey: "automaticUpdateChecks") == nil || defaults.bool(forKey: "automaticUpdateChecks")
+  }
+
+  private func confirmUpdateLaunch() {
+    let args = CommandLine.arguments
+    guard let index = args.firstIndex(of: "--macpurge-update"), args.indices.contains(index + 1),
+        let nonce = UUID(uuidString: args[index + 1]),
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String else { return }
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("macpurge-update-" + nonce.uuidString)
+    let fields = [nonce.uuidString, version, Bundle.main.bundleURL.resolvingSymlinksInPath().path, String(getpid())]
+    let receipt = Data((fields.joined(separator: "\n") + "\n").utf8)
+    try? receipt.write(to: directory.appendingPathComponent("started"), options: .withoutOverwriting)
   }
 
   func start() {
     guard timer == nil, Bundle.main.bundleIdentifier == ReleaseContract.bundleIdentifier,
       !CommandLine.arguments.contains("--demo") else { return }
     consumeInstallationResult()
+    DispatchQueue.main.async { self.confirmUpdateLaunch() }
     timer = Task { [weak self] in
       while !Task.isCancelled {
         if self?.automaticChecks == true { await self?.check(manual: false) }
@@ -171,7 +191,16 @@ struct UpdateService: Sendable {
     }
   }
 
+  private let flight = UpdateFlight()
+
   func check(manual: Bool) async {
+    if !manual && available { return }
+    await flight.run(manual: manual) { [self] in
+      await performCheck(manual: manual)
+    }
+  }
+
+  private func performCheck(manual: Bool) async {
     guard !checking, !installing else { return }
     checking = true
     if manual { lastError = nil }
@@ -183,7 +212,7 @@ struct UpdateService: Sendable {
       lastChecked = .now
       lastError = nil
     } catch {
-      if manual { lastError = error.localizedDescription }
+      if flight.report { lastError = error.localizedDescription }
     }
   }
 
